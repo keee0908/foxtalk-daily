@@ -405,3 +405,20 @@ button svg[data-direction]{display:none}
  .setting .choices{flex-wrap:wrap}
  .question .q-tag{font-size:14px}.question textarea{scroll-margin-bottom:110px}
 }
+
+.coach-link{display:flex;align-items:center;gap:10px;margin:14px 0 0;padding:12px 15px;border-radius:16px;background:#eaf4ee;color:#165339;font-size:14px}
+.coach-link button{margin-left:auto;white-space:nowrap;color:#0b6648;min-height:36px;text-decoration:underline;text-underline-offset:4px;font-weight:700}
+.link-form{font-size:15px;line-height:1.55;overflow-wrap:anywhere}
+.link-form p,.link-summary p{color:var(--body);font-size:15px;margin:6px 0 12px}
+.link-instructions,.link-summary{padding:15px 16px;margin:12px 0 18px;border-radius:16px;background:#eff6ed}
+.link-form a,.link-summary a{color:#076142;text-decoration:underline;text-underline-offset:3px}
+.link-instructions p:last-child,.link-summary p:last-child{margin-bottom:0}
+.link-form #link-token{font-size:16px;width:100%;padding:12px;margin:10px 0 8px;border:1px solid #b4c8bf;border-radius:12px;background:white}
+.link-confirm{display:flex;gap:11px;line-height:1.5;align-items:flex-start;padding:7px 0 5px;cursor:pointer}
+.link-confirm input{width:20px;height:20px;accent-color:#147858;flex-shrink:0;margin:1px 0}
+.link-form .hint{font-size:14px}#link-error{font-size:15px;color:#a3340b}
+dialog:has(.link-form){max-height:93dvh}
+.link-form p{line-height:1.55}
+.link-form .link-instructions{padding:12px 14px;margin:10px 0 14px}
+.link-form .submit{min-height:48px;width:100%;margin-top:4px}
+@media(max-width:560px){.coach-link{margin-top:11px;padding:6px 14px;gap:6px}.coach-link button{min-height:38px;font-size:15px}}

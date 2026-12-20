@@ -3514,8 +3514,593 @@ const Plans=(()=>{
 })();
 
 ;
-const LocalSync={online:false,enabled:false,conflict:null,status:'进度保存在本设备',start(){},changed(){},plan(){return null},sync(){return Promise.resolve()}};
+'use strict';
+const MobileSummary=(()=>{
+  const E=Engine;
+  const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+  const bool=x=>typeof x==='boolean';
+  const int=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
+  const date=x=>typeof x==='string'&&/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(x)&&E.dayKey(E.asDate(x))===x;
+  const known=x=>typeof x==='string'&&own(E.cards,x);
+  const hex=x=>typeof x==='string'&&/^[0-9a-f]{8}$/.test(x);
+  const sum=a=>a.reduce((n,v)=>n+v,0);
+  const copy=a=>Array.isArray(a)?[...a]:null;
+  const optional=(o,k,fn)=>!own(o,k)||fn(o[k]);
+  // Only plain JSON records are eligible. Reject extra keys even inside an attempt.
+  function fields(o,required,extra=[]){
+    if(!o||typeof o!=='object'||Array.isArray(o))return false;
+    const proto=Object.getPrototypeOf(o);
+    if(proto&&Object.getPrototypeOf(proto)!==null)return false;
+    const allowed=required.concat(extra);
+    return required.every(k=>own(o,k))&&Reflect.ownKeys(o).every(k=>{
+      const d=Object.getOwnPropertyDescriptor(o,k);
+      return allowed.includes(k)&&d.enumerable&&own(d,'value');
+    });
+  }
+  const list=(a,max,fn)=>Array.isArray(a)&&a.length<=max&&Reflect.ownKeys(a).length===a.length+1&&
+    Array.from({length:a.length},(_,i)=>i).every(i=>own(a,i)&&fn(a[i],i));
+  const tri=(a,fn)=>list(a,3,fn)&&a.length===3;
+  const levels=a=>tri(a,n=>int(n,3));
+  const ids=(a,max)=>list(a,max,known)&&new Set(a).size===a.length;
+  const scorePair=o=>tri(o.counts,n=>int(n,99999999))&&tri(o.right,(n,i)=>int(n,o.counts[i]));
+  const hasAnswers=l=>sum(l.counts)+sum(l.text?.counts||[])>0;
+  function validLog(l){
+    if(!fields(l,['counts','right','seconds','spoken','self','checked'],['open','text','practice'])||
+      !scorePair(l)||!int(l.seconds,86400)||!bool(l.checked)||
+      !optional(l,'text',t=>fields(t,['counts','right'])&&scorePair(t)&&t.counts[0]===0)||
+      !optional(l,'open',a=>tri(a,n=>int(n,l.counts[2]))&&sum(a)<=l.counts[2])||
+      !hasAnswers(l)||!int(l.spoken,sum(l.counts))||!int(l.self,sum(l.counts)+sum(l.text?.counts||[])))return false;
+    if(!own(l,'practice'))return true;
+    if(!list(l.practice,120,row=>fields(row,['id','skill','mode','grade','self','level'],['quiet']))||!Coach.validLog(l))return false;
+    // The log can predate individual attempts or hold more than the retained 120.
+    const left=[l,l.text].map(t=>t&&t.counts.map((n,i)=>[n-t.right[i],t.right[i]]));
+    let self=l.self;
+    for(const row of l.practice){
+      const pool=left[Number(!!row.quiet)];
+      if(!pool||--pool[row.skill][Number(row.grade===2)]<0||row.self&&--self<0)return false;
+    }
+    return true;
+  }
+  function lesson(l){
+    if(!l)return null;
+    const row={done:copy(l.done),started:[0,1,2].filter(i=>own(l.drafts||{},i)),complete:!!l.date};
+    if(l.date&&l.completedTrack!=null)row.completedTrack=l.completedTrack;
+    return row;
+  }
+  function recentMisses(s,day,log){
+    // A historical card may already have been reviewed on another day. Use the
+    // latest attempt per skill and format when the source retained such detail.
+    if(!log.practice?.length){
+      return Object.keys(s.box).filter(id=>known(id)&&s.box[id].weak&&s.box[id].last===day).slice(0,8);
+    }
+    const seen=new Set(),weak=new Set();
+    for(let i=log.practice.length-1;i>=0&&weak.size<8;i--){
+      const x=log.practice[i];
+      if(x.mode==='free'||x.mode==='shadow'&&!x.quiet)continue;
+      const key=[x.id,x.skill,!!x.quiet].join('/');
+      if(!seen.has(key)&&x.grade===0)weak.add(x.id);
+      seen.add(key);
+    }
+    return [...weak];
+  }
+  const validLesson=l=>l===null||(fields(l,['done','started','complete'],['completedTrack'])&&
+    tri(l.done,bool)&&bool(l.complete)&&list(l.started,3,n=>int(n,2))&&new Set(l.started).size===l.started.length&&
+    optional(l,'completedTrack',v=>l.complete&&int(v,2)));
+  function shape(x){
+    if(!fields(x,['schema','day','stamp','goal','minutes','track','cursor','quiet','levels','log','weak','progress'],
+      ['textLevels','placement','lastChange','manualDate']))return false;
+    return x.schema===1&&date(x.day)&&date(E.shift(x.day,1))&&hex(x.stamp)&&
+      [10,15,25].includes(x.goal)&&tri(x.minutes,n=>int(n,x.goal)&&n>0)&&sum(x.minutes)===x.goal&&
+      (x.track===null||int(x.track,2))&&int(x.cursor,E.total-1)&&bool(x.quiet)&&levels(x.levels)&&
+      optional(x,'textLevels',levels)&&optional(x,'manualDate',date)&&
+      optional(x,'placement',p=>fields(p,['date','score'],['quiet'])&&date(p.date)&&int(p.score,8)&&optional(p,'quiet',bool))&&
+      optional(x,'lastChange',c=>fields(c,['t','k'])&&int(c.t,2)&&date(c.k))&&
+      validLog(x.log)&&ids(x.weak,8)&&fields(x.progress,['current'],['next','locked'])&&
+      validLesson(x.progress.current)&&optional(x.progress,'next',l=>x.progress.current?.complete&&x.cursor<E.total-1&&validLesson(l))&&
+      optional(x.progress,'locked',a=>tri(a,bool));
+  }
+  function rebuild(x){
+    const s=E.initial();
+    for(const key of ['goal','track','cursor','quiet','levels','textLevels','manualDate','placement','lastChange']){
+      if(own(x,key))s[key]=x[key];
+    }
+    s.logs[x.day]=x.log;
+    for(const id of x.weak)s.box[id]={last:x.day,weak:true};
+    for(const [n,l] of [[x.cursor,x.progress.current],[x.cursor+1,x.progress.next]]){
+      if(!l)continue;
+      const row=E.lesson(s,n);
+      row.done=l.done;
+      if(l.complete)row.date=x.day;
+      if(l.completedTrack!=null)row.completedTrack=l.completedTrack;
+      for(const i of l.started)row.drafts[i]={};
+    }
+    return s;
+  }
+  function build(s,day){
+    try{
+      if(!date(day)||!s?.logs?.[day])return null;
+      const src=s.logs[day],next=E.shift(day,1),cursor=s.cursor;
+      const log={counts:copy(src.counts),right:copy(src.right),seconds:src.seconds,checked:src.checked,
+        self:src.self,spoken:src.spoken};
+      if(src.open!=null)log.open=copy(src.open);
+      if(src.text)log.text={counts:copy(src.text.counts),right:copy(src.text.right)};
+      if(!hasAnswers(log))return null;
+      if(src.practice!=null){
+        if(!Array.isArray(src.practice)||src.practice.length>120)return null;
+        log.practice=src.practice.map(({id,skill,mode,grade,self,level,quiet})=>{
+          const row={id,skill,mode,grade,self,level};
+          if(quiet===true)row.quiet=true;
+          return row;
+        });
+      }
+      const progress={current:lesson(s.lessons[cursor])};
+      if(progress.current?.complete&&cursor<E.total-1&&s.lessons[cursor+1])progress.next=lesson(s.lessons[cursor+1]);
+      // For retrospective exports only: retain which grades the next day's plan
+      // already locked, never the other day's answers, scores or activity times.
+      const later=s.logs[next];
+      if(later&&hasAnswers(later))progress.locked=[0,1,2].map(i=>!!(later.counts[i]||later.text?.counts[i]));
+      const weak=recentMisses(s,day,log);
+      const x={schema:1,day,goal:s.goal,track:s.track??null,cursor,quiet:Quiet.enabled(s),levels:copy(s.levels),log,progress,weak};
+      if(s.textLevels)x.textLevels=copy(s.textLevels);
+      if(s.manualDate!=null)x.manualDate=s.manualDate;
+      if(s.placement){
+        x.placement={date:s.placement.date,score:s.placement.score};
+        if(s.placement.quiet!==undefined)x.placement.quiet=s.placement.quiet;
+      }
+      if(s.lastChange?.k>=day)x.lastChange={t:s.lastChange.t,k:s.lastChange.k};
+      const p=Plans.forDay(s,next);
+      if(!p||p.sourceDate!==day)return null;
+      x.stamp=p.stamp;x.minutes=copy(p.minutes);
+      return valid(x)?x:null;
+    }catch{return null}
+  }
+  function valid(x){
+    try{
+      if(!shape(x))return false;
+      // The schema permits only ASCII identifiers, enumerations and numbers.
+      if(JSON.stringify(x).length>=50000)return false;
+      const p=Plans.forDay(rebuild(x),E.shift(x.day,1));
+      return !!p&&p.sourceDate===x.day&&p.stamp===x.stamp&&x.minutes.every((v,i)=>v===p.minutes[i]);
+    }catch{return false}
+  }
+  function brief(x,targetDate){
+    if(!valid(x))return null;
+    const next=E.shift(x.day,1),dateToPlan=targetDate===undefined?next:targetDate;
+    if(!date(dateToPlan)||dateToPlan<=x.day)return null;
+    const s=rebuild(x),out=Plans.brief(s,dateToPlan);
+    if(!out)return null;
+    if(dateToPlan===next&&x.progress.locked){
+      const current=Quiet.levels(s);
+      x.progress.locked.forEach((locked,i)=>{if(locked)out.plan.levels[i]=current[i]});
+    }
+    return out;
+  }
+  const safe=s=>typeof s==='string'&&s.trim().length>0&&s.length<=300&&!/[<>\x00-\x1f]/.test(s);
+  function accept(x,p){
+    try{
+      if(!fields(p,['date','sourceDate','stamp','focus','levels','minutes','reviews','reason','action'],
+        ['transfer','mission','coachNote','custom'])||!Coach.validPlan(p)||!hex(p.stamp)||
+        !tri(p.reviews,a=>ids(a,6))||!levels(p.levels)||!tri(p.minutes,n=>int(n,25))||
+        !optional(p,'transfer',v=>tri(v,id=>id===null||known(id)))||
+        !optional(p,'custom',v=>v===true)||!optional(p,'coachNote',safe)||
+        !optional(p,'mission',m=>fields(m,['en','zh','tip'])&&safe(m.en)&&safe(m.zh)&&safe(m.tip)))return false;
+      const out=brief(x,p.date);
+      return !!out&&p.sourceDate===x.day&&p.stamp===out.plan.stamp&&sum(p.minutes)===x.goal&&
+        p.levels.every((v,i)=>Math.abs(v-out.plan.levels[i])<=1)&&Plans.forDay(rebuild(x),p.date,p).custom===true;
+    }catch{return false}
+  }
+  return {build,valid,brief,accept};
+})();
+
+;
+'use strict';
+// Only the linked phone retains a credential. This store is separate from
+// all backups and lesson data. The browser never exports the encryption key.
+const MobileVault=(()=>{
+  const database='FoxTalk.link.v1',id='phone';
+  let opened;
+  function open(){
+    if(!opened)opened=new Promise((resolve,reject)=>{
+      const req=indexedDB.open(database,1);
+      req.onupgradeneeded=()=>req.result.createObjectStore('access');
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=req.onblocked=()=>reject(new Error('storage'));
+    });
+    return opened;
+  }
+  async function transaction(mode,op){
+    const db=await open();
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction('access',mode);
+      const req=op(tx.objectStore('access'));
+      tx.oncomplete=()=>resolve(req.result);
+      tx.onabort=tx.onerror=()=>reject(new Error('storage'));
+    });
+  }
+  async function put(t){
+    const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(t));
+    await transaction('readwrite',s=>s.put({key,iv,data},id));
+  }
+  async function get(){
+    const value=await transaction('readonly',s=>s.get(id));
+    if(!value)return null;
+    const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:value.iv},value.key,value.data);
+    return new TextDecoder().decode(bytes);
+  }
+  return {get,put,clear:()=>transaction('readwrite',s=>s.delete(id))};
+})();
+
+;
+'use strict';
+const MobileTransport=(()=>{
+  const endpoint='https://api.github.com/repos/keee0908/foxtalk-records';
+  const vaultId=1504614610, ownerId=292051722;
+  const isFine=t=>typeof t==='string'&&/^github_pat_[A-Za-z0-9_]{30,255}$/.test(t);
+  const text64=value=>{
+    const arr=new TextEncoder().encode(JSON.stringify(value));
+    let str='';
+    for(let i=0;i<arr.length;i+=4096)str+=String.fromCharCode(...arr.subarray(i,i+4096));
+    return btoa(str);
+  };
+  function parse(value){
+    if(typeof value!=='string'||value.length>150000)throw Error('format');
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(value),x=>x.charCodeAt(0))));
+  }
+  const validDay=d=>typeof d==='string'&&/^\d{4}-\d\d-\d\d$/.test(d)&&Engine.dayKey(Engine.asDate(d))===d;
+  let controller=new AbortController();
+  function reset(){controller.abort();controller=new AbortController()}
+  function session(token){
+    if(!isFine(token))throw Error('authorization');
+    const cancel=controller.signal;
+    async function request(path='',payload=null,missing=false){
+      if(cancel.aborted)throw Error('disconnected');
+      const task=new AbortController(),stop=()=>task.abort();
+      cancel.addEventListener('abort',stop,{once:true});
+      const timer=setTimeout(stop,18000);
+      try{
+        const headers={Accept:'application/vnd.github+json',Authorization:'Bearer '+token};
+        const data=payload?JSON.stringify(payload):null;
+        if(data)headers['Content-Type']='application/json';
+        const res=await fetch(endpoint+path,{method:data?'PUT':'GET',credentials:'omit',
+          redirect:'error',referrerPolicy:'no-referrer',cache:'no-store',signal:task.signal,
+          headers,...(data?{body:data,keepalive:data.length<50000}:{})});
+        if(missing&&res.status===404)return null;
+        if(res.status===401||res.status===404)throw Error('authorization');
+        if(res.status===403||res.status===429)throw Error(res.status===429||res.headers.get('x-ratelimit-remaining')==='0'?'rate':'permission');
+        if(res.status===409||res.status===422)throw Error('conflict');
+        if(!res.ok)throw Error('network');
+        return await res.json();
+      }finally{clearTimeout(timer);cancel.removeEventListener('abort',stop)}
+    }
+    async function check(){
+      const meta=await request();
+      if(meta.id!==vaultId||meta.owner?.id!==ownerId||meta.full_name!=='keee0908/foxtalk-records'||
+        meta.private!==true||meta.visibility!=='private'||meta.default_branch!=='main'||meta.archived||meta.disabled||meta.fork)throw Error('private');
+    }
+    async function get(path){
+      const file=await request('/contents/'+path+'?ref=main',null,true);
+      if(!file)return null;
+      if(file.type!=='file'||file.encoding!=='base64'||file.path!==path||!/^[a-f0-9]{40}$/.test(file.sha))throw Error('format');
+      return {data:parse(file.content),sha:file.sha};
+    }
+    async function write(path,body,old){
+      const content=text64(body);
+      await check();
+      const result=await request('/contents/'+path,{message:'FoxTalk '+path,branch:'main',content,...(old?{sha:old.sha}:{})});
+      if(!result?.content?.sha||result.content.path!==path)throw Error('retry');
+      return result.content.sha;
+    }
+    return {
+      async pair(){
+        await check();
+        const path='connection/phone.json',previous=await get(path);
+        const data={version:1,connected:new Date().toISOString()};
+        const sha=await write(path,data,previous);
+        const current=await get(path);
+        if(current?.sha!==sha||current.data.connected!==data.connected)throw Error('retry');
+      },
+      async push(x,confirmed=false){
+        if(!MobileSummary.valid(x)||!validDay(x.day))throw Error('format');
+        await check();
+        const path='reports/'+x.day+'.json',old=await get(path);
+        if(old){
+          if(!MobileSummary.valid(old.data)||old.data.day!==x.day)throw Error('format');
+          if(JSON.stringify(old.data)===JSON.stringify(x))return old.sha;
+          if(!confirmed&&!extendsReport(old.data,x))throw Error('conflict');
+        }
+        if(cancel.aborted)throw Error('disconnected');
+        return write(path,x,old);
+      },
+      async plans(dates){
+        if(!Array.isArray(dates)||dates.length>2||!dates.every(validDay))throw Error('format');
+        await check();
+        return Promise.all(dates.map(async date=>(await get('plans/'+date+'.json'))?.data||null));
+      }
+    };
+  }
+  function extendsReport(old,x){
+    if(old.log?.checked&&!x.log?.checked)return false;
+    if(x.cursor<old.cursor)return false;
+    for(const activity of ['counts','written']){
+      const a=(activity==='counts'?old.log:old.log?.text)?.counts;
+      const b=(activity==='counts'?x.log:x.log?.text)?.counts;
+      if(a?.some((n,i)=>n>(b?.[i]||0)))return false;
+    }
+    const prev=old.log?.practice||[],next=x.log?.practice||[];
+    if(prev.length>0&&next.length<120){
+      for(let i=0;i<prev.length;i++)if(!next[i]||next[i].id!==prev[i].id||next[i].mode!==prev[i].mode||next[i].skill!==prev[i].skill)return false;
+    }
+    return true;
+  }
+  return {isFine,session,reset};
+})();
+
+;
+'use strict';
+const LocalSync=(()=>{
+  const prefix='foxTalk.private.v1.',mark=prefix+'linked';
+  const here=()=>location.origin==='https://keee0908.github.io'&&location.pathname.startsWith('/foxtalk-daily/');
+  const read=(key,def=null)=>{try{return JSON.parse(localStorage.getItem(prefix+key))??def}catch{return def}};
+  const write=(key,value)=>localStorage.setItem(prefix+key,JSON.stringify(value));
+  let started=false,connected=false,session=null,epoch=0,paused=false,flight=null;
+  let status='仅存本机',detail='',pending={},cache={},last=null,conflictDay='',timer=0,checkpoint=0,checkedPlans=0;
+  const messages={
+    authorization:'授权已过期或无法访问私库，请重新连接。',
+    permission:'请核对私库的 Contents 读写权限。若 GitHub 暂时限流，稍后再试。',
+    format:'存档格式异常，已保留手机进度。',
+    rate:'GitHub 限流，稍后自动重试。',
+    private:'仓库身份或隐私设置有变，已暂停同步。',
+    conflict:'同一天有另一份不同的进度。为防覆盖已暂停上传。',
+    storage:'无法保存授权。请用普通 Safari 窗口并允许本地存储。',
+    disconnected:'已断开连接。'
+  };
+  const displayTime=x=>new Date(x).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
+  function update(text,note=''){
+    status=text;detail=note;
+    document.querySelectorAll('[data-sync]').forEach(el=>el.textContent=text);
+    document.querySelectorAll('[data-sync-note]').forEach(el=>el.textContent=description());
+    document.querySelectorAll('[data-do="mobile-sync"]').forEach(el=>el.textContent=connected?'教练同步':'开启教练同步');
+  }
+  const description=()=>detail||(!connected?'仅站主可连接。默认不上传任何学习记录。':
+    `${last?'最近同步于 '+displayTime(last.at)+'，练习日 '+last.day+'。':'已连接私库。第一次答题后自动上传摘要。'}${Object.keys(pending).length?' 还有待上传的练习。':''}`);
+  function problem(error){
+    const code=error.message;
+    paused=['authorization','permission','private','format','storage','conflict'].includes(code);
+    update(paused?'同步需处理':'稍后重试',messages[code]||'连接暂时中断，已保存在手机上。恢复网络后自动重试。');
+  }
+  function queue(day,force=false){
+    if(!session||!connected||!S.logs[day])return;
+    const x=MobileSummary.build(S,day);if(!x)return;
+    const known=pending[day]||read('sent.'+day);
+    const key=a=>a&&[a.stamp,a.cursor,JSON.stringify(a.progress),a.levels?.join(''),a.textLevels?.join(''),a.log?.checked].join('/');
+    if(key(known)===key(x)&&(!force||(known.log?.seconds===x.log?.seconds)))return;
+    pending[day]=x;write('pending',pending);
+    if(!paused)update('待同步');
+  }
+  function collect(recent=false){
+    if(!started||!session||!connected||storageBlocked)return;
+    try{
+      const now=today();
+      const yesterday=E.shift(now,-1);
+      if(recent&&!pending[yesterday]&&!read('sent.'+yesterday))queue(yesterday);
+      queue(now);
+    }catch{problem(Error('storage'))}
+  }
+  function schedule(ms){
+    if(!connected||paused||!session)return;
+    clearTimeout(timer);timer=setTimeout(()=>sync(),ms);
+  }
+  function changed(){
+    if(!started||!connected||!session||storageBlocked)return;
+    const now=today(),prev=pending[now];
+    collect();
+    if(prev!==pending[now]){
+      if(!checkpoint)checkpoint=Date.now();
+      schedule(Math.min(9000,Math.max(400,45000-(Date.now()-checkpoint))));
+    }
+  }
+  function acknowledged(day,x){
+    write('sent.'+day,x);
+    const limit=E.shift(today(),-9);
+    for(let i=localStorage.length-1;i>=0;i--){
+      const key=localStorage.key(i);
+      if(key?.startsWith(prefix+'sent.')&&key.slice(-10)<limit)localStorage.removeItem(key);
+    }
+    if(pending[day]===x)delete pending[day];
+    write('pending',pending);
+    last={at:Date.now(),day};write('last',last);
+  }
+  async function fetchPlans(active,version){
+    const dates=[today(),E.shift(today(),1)];
+    const plans=await active.plans(dates);
+    if(epoch!==version)return;
+    const next={};
+    for(let i=0;i<dates.length;i++){
+      const p=plans[i];
+      if(!p||p.date!==dates[i]||!Coach.validPlan(p))continue;
+      const evidence=read('sent.'+p.sourceDate)||MobileSummary.build(S,p.sourceDate);
+      if(evidence&&MobileSummary.accept(evidence,p)&&Plans.forDay(S,p.date,p)?.custom)next[p.date]=p;
+    }
+    checkedPlans=Date.now();
+    if(JSON.stringify(next)!==JSON.stringify(cache)){
+      write('plans',next);cache=next;
+      if(!activeRun&&!activeQuiz&&!pop.open&&!document.body.classList.contains('studying')&&['home','report'].includes(topTab))render();
+    }
+  }
+  async function sync(force=false,confirmedDay=''){
+    if(!connected||!session||storageBlocked||paused&&!force)return;
+    if(flight)return flight;
+    clearTimeout(timer);checkpoint=0;
+    const active=session,version=epoch;
+    flight=(async()=>{
+      let day='';
+      try{
+        for(day of Object.keys(pending).sort()){
+          if(epoch!==version)return;
+          const x=pending[day];
+          if(!x||x.day!==day||!MobileSummary.valid(x))throw Error('format');
+          update('同步中…');
+          await active.push(x,confirmedDay===day);
+          if(epoch!==version)return;
+          acknowledged(day,x);
+        }
+        conflictDay='';paused=false;
+        if((force||Date.now()-checkedPlans>300000)&&!document.hidden)await fetchPlans(active,version);
+        if(epoch!==version)return;
+        update(Object.keys(pending).length?'待同步':last?'已同步':'已连接');
+        if(Object.keys(pending).length)schedule(1000);
+      }catch(e){
+        if(epoch!==version)return;
+        if(e.message==='conflict')conflictDay=day;
+        problem(e);if(!paused&&!document.hidden)schedule(60000);
+      }
+    })().finally(()=>{if(epoch===version)flight=null});
+    return flight;
+  }
+  function flush(){
+    if(!session||!connected||paused)return;
+    collect();
+    if(Object.keys(pending).length)sync();
+  }
+  function off(){
+    epoch++;MobileTransport.reset();clearTimeout(timer);
+    session=flight=last=null;connected=paused=false;pending={};cache={};conflictDay='';
+    update('仅存本机');
+  }
+  async function disconnect(){
+    off();
+    for(let i=localStorage.length-1;i>=0;i--){
+      const k=localStorage.key(i);if(k?.startsWith(prefix))localStorage.removeItem(k);
+    }
+    try{await MobileVault.clear()}catch{update('授权清除失败','请在 GitHub 撤销该令牌。')}
+    if(!activeRun&&!activeQuiz)render();
+  }
+  async function link(value){
+    if(!here()||storageBlocked)throw Error('storage');
+    if(!MobileTransport.isFine(value))throw Error('authorization');
+    const api=MobileTransport.session(value);
+    await api.pair();
+    try{await MobileVault.put(value);if(await MobileVault.get()!==value)throw Error('storage');write('linked',true)}
+    catch{throw Error('storage')}
+    off();
+    session=MobileTransport.session(value);connected=true;last=read('last');
+    pending=read('pending',{});cache=read('plans',{});
+    update('已连接');collect(true);await sync(true);
+  }
+  async function start(){
+    if(started||!here()||storageBlocked)return;
+    started=true;
+    window.addEventListener('storage',e=>{if(e.key===mark&&e.newValue!=='true')off()});
+    window.addEventListener('online',()=>{if(!paused)sync(true)});
+    window.addEventListener('pagehide',flush);
+    window.addEventListener('pageshow',e=>{if(e.persisted&&!paused)sync(true)});
+    document.addEventListener('visibilitychange',()=>{
+      if(document.hidden)flush();else if(!paused&&connected){collect(true);sync(true)}
+    });
+    setInterval(()=>{
+      if(!document.hidden&&connected&&!paused&&!activeRun&&!activeQuiz){
+        collect(true);sync();
+      }
+    },90000);
+    if(!read('linked',false))return;
+    const version=epoch;
+    try{
+      const value=await MobileVault.get();
+      if(version!==epoch)return;
+      if(!value)throw Error('authorization');
+      session=MobileTransport.session(value);connected=true;
+      last=read('last');pending=read('pending',{});cache=read('plans',{});
+      update(last?'已同步':'已连接');
+      collect(true);await sync(true);
+    }catch(e){problem(e)}
+  }
+  return {start,changed,flush,sync,link,off:disconnect,description,messages,
+    get enabled(){return connected},get status(){return status},get conflictDay(){return conflictDay},
+    online:false,conflict:null,plan:date=>cache[date]};
+})();
 const PhonePanel={host:false,show(){}};
+
+;
+'use strict';
+const PhoneLink=(()=>{
+  const settingsURL='https://github.com/settings/personal-access-tokens';
+  const grantURL=settingsURL+'/new?name=FoxTalk+Safari&description=Daily+lesson+summaries+and+practice+plans&target_name=keee0908&expires_in=90&contents=write';
+  const external=(url,text)=>`<a href="${url}" target="_blank" rel="noopener noreferrer" class="text-link">${text}</a>`;
+  const note=()=>`<div class="link-summary"><b data-sync>${esc(LocalSync.status)}</b><p data-sync-note>${esc(LocalSync.description())}</p></div>`;
+  function view(renew=false){
+    if(LocalSync.enabled&&!renew){
+      modal('教练同步',`${note()}
+        ${LocalSync.conflictDay?`<p class="hint">${esc(LocalSync.conflictDay)} 的摘要与私库不一致。请核对本机进度后再替换。</p>${act('replace-report','查看冲突','secondary')}`:''}
+        <section class="setting"><h3>下一课怎么安排</h3><p>每次完成任务或暂时退出时同步。手机会自动重试未完成的上传。晚上由电脑上的 Codex 读取摘要并写回追问，重新打开页面即可查看。暂时读不到教练安排时，仍按本机成绩排课。</p></section>
+        <section class="setting"><h3>只同步学习摘要</h3><p>同步题号、答题等级、提示和自评、用时、难度、课程进度和打卡状态。完整进度保存在本浏览器，录音和回答原文不上传。摘要留在你的 GitHub 私库和版本历史中。</p></section>
+        <div class="row choices">${act('retry-phone','立即同步','primary')}${act('renew-phone','更新授权','secondary')}</div>
+        ${act('unlink-phone','断开此设备','skip')}`);
+      return;
+    }
+    modal(renew?'更新授权':'开启教练同步',`<div class="link-form">
+      <p>用 <b>keee0908</b> 连接私库。Codex 会根据昨天、今天及今后的练习摘要排课。</p>
+      <div class="link-instructions"><b>1　${external(grantURL,'打开 GitHub 授权页')}</b><p>选 <strong>Only select repositories</strong>，只勾选 <strong>foxtalk-records</strong>。Contents 选 Read and write，Metadata 保持只读。</p>
+      <b>2　生成并复制令牌</b><p>建议有效期 90 天。点 Generate token，复制后回到此页。请勿发到聊天里。</p></div>
+      <label for="link-token"><b>3　在这台设备连接一次</b></label>
+      <input id="link-token" type="password" placeholder="粘贴仅限此私库的精细令牌" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="266">
+      <label class="link-confirm"><input type="checkbox" id="link-scope"><span>仅授权 foxtalk-records，允许本机保存授权并自动同步。</span></label>
+      <p class="hint">同步题号、结果、提示、自评、用时、难度和打卡进度。录音与回答原文不上传。</p>
+      <div id="link-error" role="alert"></div>
+      ${act('link-phone','验证并开启同步','primary submit')}
+      ${act('close','暂不连接','skip')}</div>`);
+  }
+  async function connect(btn){
+    const field=$('#link-token'),feedback=$('#link-error');
+    if(!field||!feedback||btn.disabled)return;
+    if(!$('#link-scope')?.checked){feedback.textContent='请先确认授权范围。';return}
+    const value=field.value.trim();
+    field.value='';
+    if(!MobileTransport.isFine(value)){feedback.textContent='请使用 GitHub 生成的精细令牌。';return}
+    btn.disabled=true;btn.textContent='正在核对私库…';feedback.textContent='';
+    try{
+      await LocalSync.link(value);
+      if(field.isConnected&&pop.open)view();
+    }catch(e){
+      feedback.textContent=LocalSync.messages[e.message]||'没有完成验证，请确认网络和 GitHub 授权后重试。';
+      btn.disabled=false;btn.textContent='验证并开启同步';
+    }
+  }
+  async function handle(cmd,btn){
+    if(cmd==='mobile-sync')view();
+    if(cmd==='link-phone')await connect(btn);
+    if(cmd==='renew-phone')view(true);
+    if(cmd==='retry-phone'||cmd==='confirm-replace'){
+      btn.disabled=true;btn.textContent='正在同步…';
+      await LocalSync.sync(true,cmd==='confirm-replace'?LocalSync.conflictDay:'');
+      if(btn.isConnected&&pop.open)view();
+    }
+    if(cmd==='replace-report')modal('替换当日摘要？',`<p>将用本机 ${esc(LocalSync.conflictDay)} 的练习摘要替换私库中这一天的版本。其他日期不变。</p><div class="row choices">${act('mobile-sync','取消','secondary')}${act('confirm-replace','确认替换','primary')}</div>`);
+    if(cmd==='unlink-phone')modal('断开此设备？',`<p>将停止自动上传并清除本机授权。手机答题进度和私库中的既有摘要都保留。要让令牌失效，还需在 ${external(settingsURL,'GitHub 设置')} 中删除它。</p><div class="row choices">${act('mobile-sync','返回','secondary')}${act('confirm-unlink','确认断开','primary')}</div>`);
+    if(cmd==='confirm-unlink'){btn.disabled=true;await LocalSync.off();pop.close();notify('已断开，学习进度仍保存在本机')}
+  }
+  document.addEventListener('click',event=>{
+    const btn=event.target.closest('button[data-do]');
+    if(!btn||btn.disabled)return;
+    const cmd=btn.dataset.do;
+    if(['mobile-sync','link-phone','renew-phone','retry-phone','replace-report','confirm-replace','unlink-phone','confirm-unlink'].includes(cmd)){
+      event.stopImmediatePropagation();
+      handle(cmd,btn).catch(()=>notify('暂时无法处理，请稍后重试。'));
+    }
+  },true);
+  document.querySelector('#popup').addEventListener('close',()=>{
+    const input=document.querySelector('#link-token');if(input)input.value='';
+  });
+  window.addEventListener('DOMContentLoaded',()=>{
+    if(location.origin!=='https://keee0908.github.io'||location.pathname!=='/foxtalk-daily/'||
+      location.search!=='?coach=1'||storageBlocked||activeRun||activeQuiz||pop.open)return;
+    history.replaceState(history.state,'',location.pathname);
+    if(!LocalSync.enabled&&localStorage.getItem('foxTalk.private.v1.linked')!=='true')view();
+  },{once:true});
+  return {view};
+})();
+
 ;
 
 ;
@@ -3621,7 +4206,7 @@ function home(){
       <div class="row start-line">${act(finished?(final?'page:book':'advance'):'start:'+next,cta+icon('ArrowRight',21),'primary hero-btn')}<span class="row duration">${icon(finished?'Check':'Clock3',17)}${finished?'已完成':`约 ${times.filter((_,i)=>!l.done[i]).reduce((x,y)=>x+y,0)} 分钟`}</span></div>
     </div>
   </section>
-  <div class="home-grid">
+  <div class="coach-link"><span data-sync>${esc(LocalSync.status)}</span>${act('mobile-sync',LocalSync.enabled?'教练同步':'开启教练同步','text-link')}</div><div class="home-grid">
     <section class="missions">
       <div class="spread task-head"><div class="row"><h2>今日任务</h2>${act('difficulty',E.tracks[S.track]+icon('ChevronDown',14),'track-link','调整难度 · '+E.tracks[S.track])}</div><div class="row task-progress">${bar(n,3)}<span><strong>${n}</strong> / 3 完成</span></div></div>
       ${labels.map((label,i)=>{
@@ -3747,7 +4332,7 @@ function settings(){
     </section>
     <label class="spread setting"><div><h3>自动播放英语</h3><p>进入听力和对话时播放示范音频</p></div><input type="checkbox" role="switch" data-setting="auto" ${S.auto?'checked':''}></label>
     <div class="setting"><div class="spread"><h3>难度 · ${E.tracks[S.track]}</h3>${act('placement','水平测试'+icon('ChevronRight',16),'text-link')}</div><p>${basis()}　${act('difficulty','调整难度','text-link')}</p></div>
-    <section class="setting"><h3>进度备份</h3><p>${LocalSync.online?'同一账号下可跨设备同步。':'进度保存在当前浏览器，换设备前请导出。'}录音和自由回答原文不写入备份。<br>${act('dailyplan','查看同步与每日计划','text-link')}</p><div class="row choices">${act('export',icon('Download',17)+'导出备份','secondary')}${act('import',icon('Upload',17)+'恢复备份','secondary')}</div><input type="file" id="backup" accept=".json,application/json" hidden></section>
+    <section class="setting"><h3>进度备份</h3><p>${LocalSync.online?'同一账号下可跨设备同步。':'进度保存在当前浏览器，换设备前请导出。'}录音和自由回答原文不写入备份。<br>${act('mobile-sync',LocalSync.enabled?'教练同步':'开启教练同步','text-link')}</p><div class="row choices">${act('export',icon('Download',17)+'导出备份','secondary')}${act('import',icon('Upload',17)+'恢复备份','secondary')}</div><input type="file" id="backup" accept=".json,application/json" hidden></section>
     <p class="hint">课程内置按需加载的美式合成语音，无法播放时会尝试设备朗读。使用语音识别时，浏览器可能将音频发送给其识别服务。可选择仅录音、自评或键盘作答。</p>`);
 }
 function download(){
@@ -3852,7 +4437,7 @@ function planView(){
   const other=LocalSync.conflict?.state;
   const measure=s=>`${E.checkins(s).length} 天打卡，已学 ${Object.keys(s.box).length} 句`;
   const online=LocalSync.online;
-  modal('每日计划',`<div class="spread"><b data-sync>${esc(LocalSync.status)}</b></div>
+  modal('每日计划',`<div class="spread"><b data-sync>${esc(LocalSync.status)}</b>${act('mobile-sync',LocalSync.enabled?'教练同步':'开启教练同步','text-link')}</div>
     ${other?`<section class="setting"><h3>两台设备都修改了进度</h3><p>这台设备有 ${measure(S)}，服务器有 ${measure(other)}。请选择保留哪份进度，另一份会临时备份在本设备。</p><div class="row choices">${act('use:remote','用服务器进度','primary')}${act('use:local','保留这台设备','secondary')}</div></section>`:''}
     ${view(E.shift(today(),1),'明日预排')}${planOn(today())?view(today(),'今日安排'):''}
     <p class="hint">优先练容易卡住的内容，独立完成得越多，提示越少。文字和听说分开计分。已开始的题组保留进度，周挑战和整段练习保留原题。</p>
@@ -4022,7 +4607,7 @@ function launch(run){
   showQuestion();
 }
 function quit(){
-  stopMedia();activeRun=null;activeQuiz=null;prompt={};pop.close();save();render(true);
+  stopMedia();activeRun=null;activeQuiz=null;prompt={};pop.close();save();LocalSync.flush();render(true);
 }
 function practiceShell(title,n,total,content){
   document.body.classList.add('studying');
@@ -4197,7 +4782,7 @@ function next(){
   if(!r.feedback&&it.mode!=='learn')return;
   if(r.pos+1<r.tasks.length){r.pos++;r.feedback=null;save();showQuestion();return}
   stopMedia();activeTime();
-  const prevTrack=S.track,info=E.complete(S,r,today());save();
+  const prevTrack=S.track,info=E.complete(S,r,today());save();LocalSync.flush();
   const lesson=S.lessons[r.day],finished=!!lesson?.date&&r.kind==='daily',nextTask=lesson?.done.indexOf(false)??-1;
   const misses=[...new Set(r.results.filter(x=>x.grade===0&&!x.free).map(x=>x.id))];
   const breakdown=[2,1,0].map((g,i)=>`<div><b>${r.results.filter(x=>x.grade===g).length}</b>${['独立完成','跟读或提示','待加强'][i]}</div>`).join('');
