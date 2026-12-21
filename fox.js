@@ -3019,8 +3019,26 @@ const Engine = (() => {
     return s.lessons[d]??={done:[false,false,false],drafts:{},date:null,scores:[null,null,null]};
   }
   function sync(s,k){
-    const item=s.lessons[s.cursor];
-    if(item?.date && item.date<k && s.cursor<total-1) s.cursor++;
+    while(s.cursor<total-1 && s.lessons[s.cursor]?.date && s.lessons[s.cursor].date<k)s.cursor++;
+  }
+  const completedCount=s=>Object.entries(s.lessons).filter(([d,l])=>+d<total&&l.date).length;
+  // Old versions persisted the final answer before the optional result screen.
+  // Only settle fully answered main-course drafts with a matching dated log.
+  function recoverCompleted(s,k){
+    const l=s.lessons[s.cursor];
+    if(!l||l.date)return 0;
+    const pending=Object.values(l.drafts).filter(r=>{
+      if(r.kind!=='daily'||r.day!==s.cursor||l.done[r.task]||!r.feedback||r.pos!==r.tasks.length-1)return false;
+      const last=r.results.at(-1),day=last?.at;
+      if(!last||last.grade!==r.feedback.grade||typeof day!=='string'||!/^\d{4}-\d\d-\d\d$/.test(day)||
+        day>k||dayKey(asDate(day))!==day||!s.logs[day])return false;
+      const row=last.quiet?s.logs[day].text:s.logs[day];
+      const questions=r.tasks.filter(it=>it.mode!=='learn');
+      return row?.counts[r.task]>0&&questions.length===r.results.length&&
+        questions.every((it,i)=>it.id===r.results[i].id);
+    }).sort((a,b)=>a.results.at(-1).at.localeCompare(b.results.at(-1).at));
+    for(const r of pending)complete(s,r,r.results.at(-1).at);
+    return pending.length;
   }
   const checkins=s=>Object.keys(s.logs).filter(key=>s.logs[key].checked).sort();
   function streak(s,k){
@@ -3218,6 +3236,9 @@ const Engine = (() => {
           (typeof Coach==='undefined'||Coach.validLog(l)))&&
         obj(s.lessons)&&Object.entries(s.lessons).every(([key,l])=>/^\d+$/.test(key)&&Number(key)<days.length&&(!l.date||date(l.date))&&tri(l.done,bool)&&tri(l.scores,v=>v===null||num(v))&&obj(l.drafts)&&
           (l.textScores===undefined||tri(l.textScores,v=>v===null||num(v)&&v<=100))&&
+          (l.recordedByUser===undefined||(key==='0'&&l.date&&s.logs[l.date]?.checked&&obj(l.recordedByUser)&&
+            tri(l.recordedByUser.done,bool)&&bool(l.recordedByUser.hadLog)&&bool(l.recordedByUser.checked)&&
+            (l.recordedByUser.started===null||date(l.recordedByUser.started))))&&
           (!l.paused||(obj(l.paused)&&Object.keys(l.paused).every(t=>/^[012]$/.test(t))))&&
           [l.drafts,...Object.values(l.paused||{})].every(group=>obj(group)&&Object.entries(group).every(([t,r])=>/^[012]$/.test(t)&&r.task===Number(t)&&r.kind==='daily'&&r.day===Number(key)&&lvl(r.level)&&[10,15,25].includes(r.goal)&&num(r.pos)&&Array.isArray(r.tasks)&&r.pos<r.tasks.length&&
             (r.quiet===undefined||bool(r.quiet))&&
@@ -3226,7 +3247,7 @@ const Engine = (() => {
             r.results.length===r.tasks.slice(0,r.pos).filter(it=>it.mode!=='learn').length+(r.feedback?1:0)&&(!r.feedback||(r.tasks[r.pos].mode!=='learn'&&[0,1,2].includes(r.feedback.grade))))));
     }catch{return false}
   }
-  return {tracks,dayFor,weekFor,upgrade,calibrate,chooseTrack,days,total,weeks,trips,tripDays,cards,allIds,skills,levels,modeText,dates,timePlan,pad,dayKey,asDate,shift,shuffle,norm,match,initial,log,lesson,sync,checkins,streak,due,plannedReview,remember,strength,adapt,complete,makeRun,record,valid,percentWeak};
+  return {tracks,dayFor,weekFor,upgrade,calibrate,chooseTrack,days,total,weeks,trips,tripDays,cards,allIds,skills,levels,modeText,dates,timePlan,pad,dayKey,asDate,shift,shuffle,norm,match,initial,log,lesson,sync,checkins,streak,due,plannedReview,remember,strength,adapt,complete,recoverCompleted,completedCount,makeRun,record,valid,percentWeak};
 })();
 
 ;
@@ -3793,6 +3814,21 @@ const MobileTransport=(()=>{
       return result.content.sha;
     }
     return {
+      // Append-only course milestones. Only completed dates and whether a
+      // date was self-reported travel between devices, never full saves.
+      async completed(rows){
+        const valid=a=>Array.isArray(a)&&a.length<=Engine.total&&a.every(pair=>
+          Array.isArray(pair)&&pair.length===2&&validDay(pair[0])&&typeof pair[1]==='boolean');
+        if(!valid(rows))throw Error('format');
+        const path='progress/completed.json';
+        await check();
+        const file=await get(path),prior=file?file.data?.rows:[];
+        if(file&&(file.data?.version!==1||!valid(prior)))throw Error('format');
+        if(prior.length>=rows.length)return prior;
+        const merged=[...prior,...rows.slice(prior.length)];
+        await write(path,{version:1,rows:merged},file);
+        return merged;
+      },
       async pair(){
         await check();
         const path='connection/phone.json',previous=await get(path);
@@ -3846,6 +3882,7 @@ const LocalSync=(()=>{
   const write=(key,value)=>localStorage.setItem(prefix+key,JSON.stringify(value));
   let started=false,connected=false,session=null,epoch=0,paused=false,flight=null;
   let status='仅存本机',detail='',pending={},cache={},last=null,conflictDay='',timer=0,checkpoint=0,checkedPlans=0;
+  let knownCompletions=-1;
   const messages={
     authorization:'授权已过期或无法访问私库，请重新连接。',
     permission:'请核对私库的 Contents 读写权限。若 GitHub 暂时限流，稍后再试。',
@@ -3884,7 +3921,8 @@ const LocalSync=(()=>{
     try{
       const now=today();
       const yesterday=E.shift(now,-1);
-      if(recent&&!pending[yesterday]&&!read('sent.'+yesterday))queue(yesterday);
+      const prior=pending[yesterday]||read('sent.'+yesterday);
+      if(recent&&(!prior||S.logs[yesterday]?.checked&&!prior.log?.checked))queue(yesterday);
       queue(now);
     }catch{problem(Error('storage'))}
   }
@@ -3896,10 +3934,45 @@ const LocalSync=(()=>{
     if(!started||!connected||!session||storageBlocked)return;
     const now=today(),prev=pending[now];
     collect();
-    if(prev!==pending[now]){
+    if(prev!==pending[now]||knownCompletions>=0&&completionList().length>knownCompletions){
       if(!checkpoint)checkpoint=Date.now();
       schedule(Math.min(9000,Math.max(400,45000-(Date.now()-checkpoint))));
     }
+  }
+  function completionList(){
+    const rows=[];
+    for(let i=0;i<E.total;i++){
+      const l=S.lessons[i];
+      if(!l?.date||!l.done.every(Boolean)||!S.logs[l.date]?.checked)break;
+      // Do not share a reversible correction until the next lesson is started.
+      if(i===0&&mayUndoFirst())break;
+      rows.push([l.date,!!l.recordedByUser||l.syncedByUser===true]);
+    }
+    return rows;
+  }
+  async function alignProgress(active,version){
+    const rows=await active.completed(completionList());
+    if(epoch!==version)return;
+    knownCompletions=rows.length;
+    if(activeRun||activeQuiz||storageBlocked||document.body.classList.contains('studying'))return;
+    if(reloadOtherTab())return;
+    let count=0;
+    for(let i=0;i<rows.length;i++){
+      const [day,manual]=rows[i];
+      if(day>today())break;
+      if(S.lessons[i]?.date)continue;
+      const l=E.lesson(S,i);
+      l.done=[true,true,true];l.date=day;l.syncedByUser=manual;
+      E.log(S,day).checked=true;
+      if(!S.started||S.started>day)S.started=day;
+      count++;
+    }
+    if(!count)return;
+    E.sync(S,today());
+    while(S.cursor<rows.length-1&&S.lessons[S.cursor]?.date)S.cursor++;
+    save();render();
+    if(pop.open&&$('#first-date'))pop.close();
+    notify('已从私库补齐 '+count+' 课，保留本机作答');
   }
   function acknowledged(day,x){
     write('sent.'+day,x);
@@ -3937,6 +4010,10 @@ const LocalSync=(()=>{
     flight=(async()=>{
       let day='';
       try{
+        if(force||Date.now()-checkedPlans>300000||completionList().length>knownCompletions){
+          await alignProgress(active,version);
+          if(epoch!==version)return;
+        }
         for(day of Object.keys(pending).sort()){
           if(epoch!==version)return;
           const x=pending[day];
@@ -3950,7 +4027,7 @@ const LocalSync=(()=>{
         if((force||Date.now()-checkedPlans>300000)&&!document.hidden)await fetchPlans(active,version);
         if(epoch!==version)return;
         update(Object.keys(pending).length?'待同步':last?'已同步':'已连接');
-        if(Object.keys(pending).length)schedule(1000);
+        if(Object.keys(pending).length||completionList().length>knownCompletions)schedule(1000);
       }catch(e){
         if(epoch!==version)return;
         if(e.message==='conflict')conflictDay=day;
@@ -3962,11 +4039,11 @@ const LocalSync=(()=>{
   function flush(){
     if(!session||!connected||paused)return;
     collect();
-    if(Object.keys(pending).length)sync();
+    if(Object.keys(pending).length||completionList().length>knownCompletions)sync();
   }
   function off(){
     epoch++;MobileTransport.reset();clearTimeout(timer);
-    session=flight=last=null;connected=paused=false;pending={};cache={};conflictDay='';
+    session=flight=last=null;connected=paused=false;pending={};cache={};conflictDay='';knownCompletions=-1;
     update('仅存本机');
   }
   async function disconnect(){
@@ -4018,7 +4095,7 @@ const LocalSync=(()=>{
   }
   return {start,changed,flush,sync,link,off:disconnect,description,messages,
     get enabled(){return connected},get status(){return status},get conflictDay(){return conflictDay},
-    online:false,conflict:null,plan:date=>cache[date]};
+    browserOnly:true,online:false,conflict:null,plan:date=>cache[date]};
 })();
 const PhonePanel={host:false,show(){}};
 
@@ -4034,7 +4111,7 @@ const PhoneLink=(()=>{
       modal('教练同步',`${note()}
         ${LocalSync.conflictDay?`<p class="hint">${esc(LocalSync.conflictDay)} 的摘要与私库不一致。请核对本机进度后再替换。</p>${act('replace-report','查看冲突','secondary')}`:''}
         <section class="setting"><h3>下一课怎么安排</h3><p>每次完成任务或暂时退出时同步。手机会自动重试未完成的上传。晚上由电脑上的 Codex 读取摘要并写回追问，重新打开页面即可查看。暂时读不到教练安排时，仍按本机成绩排课。</p></section>
-        <section class="setting"><h3>只同步学习摘要</h3><p>同步题号、答题等级、提示和自评、用时、难度、课程进度和打卡状态。完整进度保存在本浏览器，录音和回答原文不上传。摘要留在你的 GitHub 私库和版本历史中。</p></section>
+        <section class="setting"><h3>跨设备接着学</h3><p>两台设备都开启教练同步后，会补齐已完成的课次和打卡日期。未完成的题组留在原浏览器。换设备前请等到显示「已同步」。</p><p>题号、答题等级、提示和自评、用时、难度、进度和打卡摘要保存在 GitHub 私库和版本历史中。录音与回答原文不上传。</p></section>
         <div class="row choices">${act('retry-phone','立即同步','primary')}${act('renew-phone','更新授权','secondary')}</div>
         ${act('unlink-phone','断开此设备','skip')}`);
       return;
@@ -4046,7 +4123,7 @@ const PhoneLink=(()=>{
       <label for="link-token"><b>3　在这台设备连接一次</b></label>
       <input id="link-token" type="password" placeholder="粘贴仅限此私库的精细令牌" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" maxlength="266">
       <label class="link-confirm"><input type="checkbox" id="link-scope"><span>仅授权 foxtalk-records，允许本机保存授权并自动同步。</span></label>
-      <p class="hint">同步题号、结果、提示、自评、用时、难度和打卡进度。录音与回答原文不上传。</p>
+      <p class="hint">同步题号、结果、提示、自评、用时和难度。已连接的设备会共享完成课次和日期。录音与回答原文不上传。</p>
       <div id="link-error" role="alert"></div>
       ${act('link-phone','验证并开启同步','primary submit')}
       ${act('close','暂不连接','skip')}</div>`);
@@ -4118,20 +4195,41 @@ const weekStart=k=>E.shift(k,-((E.asDate(k).getDay()+6)%7));
 const formatDate=k=>{const d=E.asDate(k);return `${d.getMonth()+1}月${d.getDate()}日`};
 const milestone=()=>S.started?formatDate(E.shift(S.started,181)):'将在第一课后计算';
 let S=E.initial(), storageBlocked=false, currentDay=today(), topTab='home', activeRun=null, activeQuiz=null;
+let recoveredTasks=0,storedProgress=null;
+function loadProgress(data){
+  S=E.upgrade(data);
+  recoveredTasks=E.recoverCompleted(S,today());
+  E.sync(S,today());
+}
 let monthDate, pendingImport, routeType='main', openWeek=-1, reviewFilter='due', searchValue='', noticeTimer;
 function warnStorage(msg){
   $('#warning').innerHTML=esc(msg);storageBlocked=true;
 }
 try{
-  const raw=localStorage.getItem(KEY);
+  const raw=storedProgress=localStorage.getItem(KEY);
   if(raw){
     const data=JSON.parse(raw);
-    if(E.valid(data)){S=E.upgrade(data);save()}else warnStorage('原记录无法识别，已暂停保存。请在设置中恢复有效备份。');
-  }else{localStorage.setItem(KEY,JSON.stringify(S))}
+    if(E.valid(data)){loadProgress(data);save()}else warnStorage('原记录无法识别，已暂停保存。请在设置中恢复有效备份。');
+  }else{save()}
 }catch{warnStorage('无法读取本地记录。请使用普通浏览模式并允许本地存储，离开前可在设置中导出备份。')}
 function save(){
   if(storageBlocked)return;
-  try{localStorage.setItem(KEY,JSON.stringify(S));LocalSync.changed()}catch{warnStorage('进度无法保存，请在设置里导出备份。')}
+  try{
+    // Safari can restore a tab before delivering the other tab's storage event.
+    if(LocalSync.browserOnly&&reloadOtherTab())return;
+    const data=JSON.stringify(S);
+    if(data!==storedProgress||!LocalSync.browserOnly)localStorage.setItem(KEY,data);
+    storedProgress=data;LocalSync.changed();
+  }catch{warnStorage('进度无法保存，请在设置里导出备份。')}
+}
+function reloadOtherTab(){
+  const raw=localStorage.getItem(KEY);
+  if(raw===storedProgress||!raw)return false;
+  const data=JSON.parse(raw);
+  if(!E.valid(data)){warnStorage('另一窗口的存档异常，已暂停写入。请先导出备份。');return true}
+  storedProgress=raw;stopMedia();activeRun=activeQuiz=null;pop.close();
+  loadProgress(data);render();notify('已载入另一窗口的学习进度');
+  return true;
 }
 function notify(message){
   const box=pop.open?pop.querySelector('.pop-notice'):$('#notice');
@@ -4179,6 +4277,63 @@ function description(d){
   if(d.swap)return '换一个熟悉的话题，用本周的新表达接话。';
   return '本周目标 · '+d.w.goal;
 }
+function lessonStatus(day){
+  const l=S.lessons[day],n=l.done.filter(Boolean).length;
+  return l.date?`第 ${day+1} 课已完成 · 累计 ${E.completedCount(S)} / ${E.total} 课`:
+    `本课已保存 ${n} / 3 项，还剩 ${3-n} 项`;
+}
+function mayUndoFirst(){
+  const l=S.lessons[1];
+  return S.cursor===1&&S.lessons[0]?.recordedByUser&&(!l||
+    !l.done.some(Boolean)&&!Object.keys(l.drafts).length&&!Object.values(l.paused||{}).some(g=>Object.keys(g).length));
+}
+function progressLink(){
+  if(storageBlocked)return '';
+  return !S.cursor&&!S.lessons[0]?.date?act('progress','第一课已学过？','text-link'):
+    mayUndoFirst()?act('progress','查看补记','text-link'):'';
+}
+function progressView(){
+  const first=E.lesson(S,0),n=first.done.filter(Boolean).length;
+  if(storageBlocked){notify('当前无法保存，请先备份已有记录。');return}
+  if(S.cursor||first.date){
+    modal('学习进度',`<p>已完成 ${E.completedCount(S)} / ${E.total} 课。${first.date?'第一课于 '+formatDate(first.date)+(first.recordedByUser?' 补记。':' 完成。'):''}</p>
+      ${mayUndoFirst()?'<p class="hint">补记不增加分数或练习时长。开始第二课前可以撤销。</p>'+act('undo-first','撤销补记','secondary submit'):''}
+      ${act('close','返回学习页','primary submit')}`);
+    return;
+  }
+  const lastDay=E.shift(today(),-1),log=S.logs[today()];
+  const answers=log?numTotal(log.counts)+numTotal(log.text?.counts||[]):0;
+  modal('补记第一课',`<p>本机的第一课已完成 ${n} / 3 项。如果你已在其他设备学完整课，选好日期就能从第二课继续。</p>
+    <div class="setting"><label for="first-date"><b>第一课实际完成日期</b></label>
+    <input id="first-date" type="date" value="${lastDay}" max="${lastDay}" required></div>
+    <div class="well">${answers?'今天的 '+answers+' 次作答保留为复习。':'保留本机已有记录。'}只补当天的打卡，不给今天打卡，不增加分数或用时。</div>
+    <p class="hint">第二课开始前，可通过「查看补记」撤销。</p>
+    ${act('record-first','确认补记，进入第 2 课','primary submit')}
+    ${act('close','暂不补记','skip')}`);
+}
+function recordFirst(){
+  const date=$('#first-date')?.value;
+  if(!date||!/^\d{4}-\d\d-\d\d$/.test(date)||E.dayKey(E.asDate(date))!==date||date>=today()){
+    notify('请选择今天以前的实际完成日期。');return;
+  }
+  if(storageBlocked||S.cursor||S.lessons[0]?.date||!pop.open)return;
+  const l=E.lesson(S,0);
+  l.recordedByUser={done:[...l.done],started:S.started,hadLog:!!S.logs[date],checked:!!S.logs[date]?.checked};
+  l.done=[true,true,true];l.date=date;l.completedTrack=S.track;
+  if(!S.started||S.started>date)S.started=date;
+  E.log(S,date).checked=true;
+  E.sync(S,today());pop.close();topTab='home';save();render(true);
+  if(!storageBlocked&&S.lessons[0]?.recordedByUser)notify('第一课已补记，可以继续第二课了。');
+}
+function undoFirst(){
+  if(storageBlocked||!mayUndoFirst())return;
+  const l=S.lessons[0],prev=l.recordedByUser,day=l.date;
+  if(!prev.hadLog&&!S.logs[day]?.practice?.length)delete S.logs[day];
+  else if(S.logs[day])S.logs[day].checked=prev.checked;
+  l.done=prev.done;l.date=null;delete l.completedTrack;delete l.recordedByUser;
+  S.cursor=0;S.started=prev.started;
+  pop.close();topTab='home';save();render(true);notify('已撤销补记，原有答题记录已保留。');
+}
 function home(){
   const day=S.cursor,d=E.dayFor(S,day),l=E.lesson(S,day),n=l.done.filter(Boolean).length;
   const times=planOn(today())?.minutes||E.timePlan[S.goal],due=E.plannedReview(S,today(),d).length;
@@ -4197,7 +4352,7 @@ function home(){
   }
   const title=finished?'今天的任务完成啦！':d.name;
   const cta=finished?(final?'继续复习':'提前学下一课'):(n||Object.keys(l.drafts).length?'继续学习':'开始学习');
-  const progress=E.checkins(S).length;
+  const progress=E.checkins(S).length,done=E.completedCount(S);
   return `${modeBar()}<section class="hero">
     <div class="hero-content">
       <div class="eyebrow"><span class="day-tag">DAY ${E.pad(day+1)}</span><span>第 ${d.wi+1} 周</span><i></i>${esc(d.w.title)}</div>
@@ -4222,7 +4377,7 @@ function home(){
       ${act(S.placement||S.started?'difficulty':'placement',`<div><h3>${S.placement||S.started?'当前难度 · '+E.tracks[S.track]:'英语水平测试'}</h3><p>${S.placement||S.started?basis():'用 3 分钟，找到适合你的起点'}</p><span class="row text-link">${S.placement||S.started?'查看调整依据':'开始测试'} ${icon('ArrowRight',17)}</span></div>${pic(4,100)}`,'card placement-panel')}
     </aside>
   </div>
-  ${dailyCard()}<section class="card journey-mini"><div class="row">${pic(6,54)}<div><h3>一年英语计划</h3><p>半年独立旅行 · 一年练习自然交流</p></div></div><div class="grow">${bar(day+Number(finished),E.total)}<div class="spread muted small"><span>${day+Number(finished)} / ${E.total} 课</span><span>52 周</span></div></div>${act('page:route','查看路线'+icon('ChevronRight',16),'text-link')}</section>`;
+  ${dailyCard()}<section class="card journey-mini"><div class="row">${pic(6,54)}<div><h3>一年英语计划</h3><p>${finished?'今天这课已完成':`第 ${day+1} 课 · 已完成 ${n} / 3 项`}</p></div></div><div class="grow">${bar(done,E.total)}<div class="spread muted small"><span>已完成 ${done} / ${E.total} 课</span><span>52 周</span></div>${progressLink()}</div>${act('page:route','查看路线'+icon('ChevronRight',16),'text-link')}</section>`;
 }
 function calendarView(shift=0){
   const k=today();if(!shift)monthDate=E.asDate(k);
@@ -4279,7 +4434,7 @@ function book(){
    <label class="search">${icon('Search',18)}<input id="query" type="search" placeholder="搜索中文或英文" value="${esc(searchValue)}"></label></div><div id="entries">${bookRows()}</div>`;
 }
 function report(){
-  const logs=Object.values(S.logs),k=today(),done=Object.values(S.lessons).filter(l=>l.date).length;
+  const logs=Object.values(S.logs),k=today(),done=E.completedCount(S);
   const sum=f=>numTotal(logs.map(f)),change=S.lastChange;
   const open=[0,1,2].map(i=>sum(l=>l.open?.[i]||0));
   const text=[1,2].map(t=>[sum(l=>l.text?.right[t]||0),sum(l=>l.text?.counts[t]||0)]);
@@ -4325,6 +4480,7 @@ function difficulty(){
 }
 function settings(){
   modal('学习设置',`<section class="setting"><h3>每天练多久</h3><div class="row choices">${[10,15,25].map(n=>act('goal:'+n,n+' 分钟',S.goal===n?'active':'')).join('')}</div><p>预计时长会随作答速度变化。修改后从下一项新任务生效。</p></section>
+    ${progressLink()}
     <section class="setting"><div class="spread"><h3>英语发音</h3>${act('voiceSample',icon('Volume2',17)+'试听对话','text-link')}</div>
       <select id="voices" aria-label="朗读音色">${voiceChoices()}</select>
       <div class="row choices">${[[.85,'舒缓'],[1,'自然'],[1.12,'稍快']].map(([n,label])=>act('speed:'+n,label,(S.slow?.85:S.speed||1)===n?'active':'')).join('')}</div>
@@ -4359,6 +4515,9 @@ document.addEventListener('change',async e=>{
 document.addEventListener('click',e=>{
   const btn=e.target.closest('button[data-do]');if(!btn||btn.disabled)return;
   const [cmd,arg,b]=btn.dataset.do.split(':');
+  if(cmd==='progress'){progressView();return}
+  if(cmd==='record-first'){recordFirst();return}
+  if(cmd==='undo-first'){undoFirst();return}
   
   if(cmd==='mode'){changeMode(arg==='quiet');return}
   if(cmd==='dailyplan'){planView();return}
@@ -4387,7 +4546,7 @@ document.addEventListener('click',e=>{
   if(cmd==='export'){download();return}
   if(cmd==='import'){$('#backup').click();return}
   if(cmd==='restore'&&pendingImport){
-    S=E.upgrade(pendingImport);pendingImport=null;storageBlocked=false;$('#warning').textContent='';save();pop.close();topTab='home';render(true);notify('学习进度已恢复');return;
+    loadProgress(pendingImport);pendingImport=null;storageBlocked=false;$('#warning').textContent='';save();pop.close();topTab='home';render(true);notify('学习进度已恢复');return;
   }
   if(cmd==='page'){pop.close();stopMedia();topTab=arg;routeType='main';openWeek=-1;searchValue='';reviewFilter='due';render(true);return}
   if(cmd==='advance'){if(S.lessons[S.cursor]?.date&&S.cursor<E.total-1)S.cursor++;save();render(true);return}
@@ -4402,7 +4561,14 @@ document.addEventListener('click',e=>{
 });
 pop.addEventListener('close',()=>{if(!activeRun&&!activeQuiz)cancelVoice()});
 pop.addEventListener('click',e=>{if(e.target===pop){const r=pop.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)pop.close()}});
-window.addEventListener('storage',e=>{if(e.key===KEY&&e.newValue){try{const updated=JSON.parse(e.newValue);if(E.valid(updated)){stopMedia();activeRun=activeQuiz=null;S=E.upgrade(updated);pop.close();render();notify('进度已从其他窗口同步')}}catch{}}});
+window.addEventListener('storage',e=>{if(e.key===KEY&&e.newValue&&!storageBlocked)try{reloadOtherTab()}catch{}});
+window.addEventListener('pageshow',e=>{
+  if(e.persisted&&!storageBlocked)try{reloadOtherTab()}catch{}
+  if(currentDay!==today()&&!activeRun&&!activeQuiz)render();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&currentDay!==today()&&!activeRun&&!activeQuiz)render();
+});
 setInterval(()=>{if(currentDay!==today()&&!activeRun&&!activeQuiz)render()},20000);
 
 ;
@@ -4607,6 +4773,7 @@ function launch(run){
   showQuestion();
 }
 function quit(){
+  if(activeRun?.kind==='daily'&&activeRun.feedback&&activeRun.pos===activeRun.tasks.length-1)finishRun(activeRun);
   stopMedia();activeRun=null;activeQuiz=null;prompt={};pop.close();save();LocalSync.flush();render(true);
 }
 function practiceShell(title,n,total,content){
@@ -4741,6 +4908,15 @@ function drawOrder(){
   const {selected,words}=prompt;
   $('#order').innerHTML=`<div class="slots">${selected.length?selected.map(j=>act('word:'+j,esc(words[j]),'tile used')).join(''):'<span class="muted">点击下方单词组句</span>'}</div><div class="tiles">${words.map((w,j)=>act('word:'+j,esc(w),'tile '+(selected.includes(j)?'hidden':'active'))).join('')}</div>`;
 }
+const settledRuns=new WeakMap();
+function finishRun(r){
+  if(settledRuns.has(r))return settledRuns.get(r);
+  const prevTrack=S.track,info=E.complete(S,r,r.results.at(-1)?.at||today());
+  const result={prevTrack,info};
+  settledRuns.set(r,result);
+  return result;
+}
+const canRevise=(fb,it)=>fb.grade===0&&fb.answer&&['talk','shadow','write','recall'].includes(Quiet.mode(S,it));
 function feedbackBody(c,fb,it){
   const good=fb.grade===2,part=fb.grade===1;
   const label=good?(activeRun.results.at(-1)?.method==='self'||activeRun.results.at(-1)?.method==='record'?'已独立回答':'答对了'):part?'完成了一次练习':'这句值得再练';
@@ -4752,7 +4928,8 @@ function feedbackBody(c,fb,it){
     `<div class="reference"><div class="partner">${Quiet.enabled(S)?'':act('cue',icon('Volume2',18),'round','播放对方原声')}<div><strong lang="en">${esc(c.cue)}</strong><p>${esc(c.meaning)}</p></div></div>
     <div class="partner">${Quiet.enabled(S)?'':act('play',icon('Volume2',18),'round','播放示范回答')}<div><strong lang="en">${esc(c.en)}</strong><p>${esc(c.zh)}</p></div></div></div>
     <div class="note">${icon('Lightbulb',20)}<span>${esc(c.note)}</span></div>
-    ${!good&&!part&&answer&&['talk','shadow','write','recall'].includes(Quiet.mode(S,it))?`<p class="hint">只匹配常见变体，其他说法也可能正确。${act('equivalent','我的意思相同，改为自评','text-link')}</p>`:''}`}
+    ${canRevise(fb,it)?`<p class="hint">只匹配常见变体，其他说法也可能正确。${act('equivalent','我的意思相同，改为自评','text-link')}</p>`:''}`}
+   ${final&&r.kind==='daily'&&settledRuns.has(r)&&!storageBlocked?`<p class="saved-progress" role="status">${icon('CircleCheck',17)}${lessonStatus(r.day)}</p>`:''}
    ${mainBtn('next',final?'查看结果':'下一步')}`;
 }
 function showCompare(){
@@ -4774,6 +4951,11 @@ function submitGrade(grade,answer='',method='choice'){
   r.feedback={grade};
   Object.defineProperty(r.feedback,'answer',{value:answer,enumerable:false});
   Object.defineProperty(r.feedback,'before',{value:before,enumerable:false});
+  // A last answer with an available correction stays editable. Quitting or
+  // restoring its draft settles that grade using the original answer date.
+  if(r.kind==='daily'&&r.pos===r.tasks.length-1&&!canRevise(r.feedback,it)){
+    finishRun(r);save();LocalSync.flush?.();showQuestion();return;
+  }
   save();showQuestion();
 }
 function next(){
@@ -4782,11 +4964,11 @@ function next(){
   if(!r.feedback&&it.mode!=='learn')return;
   if(r.pos+1<r.tasks.length){r.pos++;r.feedback=null;save();showQuestion();return}
   stopMedia();activeTime();
-  const prevTrack=S.track,info=E.complete(S,r,today());save();LocalSync.flush();
+  const {prevTrack,info}=finishRun(r);save();LocalSync.flush?.();
   const lesson=S.lessons[r.day],finished=!!lesson?.date&&r.kind==='daily',nextTask=lesson?.done.indexOf(false)??-1;
   const misses=[...new Set(r.results.filter(x=>x.grade===0&&!x.free).map(x=>x.id))];
   const breakdown=[2,1,0].map((g,i)=>`<div><b>${r.results.filter(x=>x.grade===g).length}</b>${['独立完成','跟读或提示','待加强'][i]}</div>`).join('');
-  const title=info.checked?'今日打卡成功！':finished?'这一课完成了！':r.kind==='review'?'复习完成':'任务完成！';
+  const title=info.checked?(lesson?.date&&lesson.date!==today()?formatDate(lesson.date)+' 已打卡':'今日打卡成功！'):finished?'这一课完成了！':r.kind==='review'?'复习完成':r.kind==='daily'?'本课已完成 '+lesson.done.filter(Boolean).length+' / 3 项':'加练完成！';
   const changed=S.track!==prevTrack?`近期得分 ${S.basis}%，下一项练习已调整为「${E.tracks[S.track]}」。`:info.changed?`${Quiet.skills(S)[r.task]}难度已调为「${E.levels[Quiet.levels(S)[r.task]]}」。`:'';
   const hint=misses.length?`${misses.length} 句需要再练，明天起会优先复习。`:r.results.some(x=>x.free&&!x.grade)?'自由表达有点难，下次先用一句话说清主旨。':'下次会按掌握程度安排复习。';
   const scenes=E.days[r.day].exam&&r.task===2?[...new Set(r.results.filter(x=>!x.free).map(x=>E.cards[x.id].name))]:[];
@@ -4879,7 +5061,9 @@ function doPractice(cmd,arg,btn){
       Coach.correct(S,r,old.at||today());
       if(!old.quiet&&r.kind==='daily'&&it.mode!=='shadow')S.history[r.task][S.history[r.task].length-1]=1;
       E.log(S,old.at||today()).self++;
-      old.grade=1;r.feedback.grade=1;save();showQuestion();
+      old.grade=1;r.feedback.grade=1;
+      if(r.kind==='daily'&&r.pos===r.tasks.length-1)finishRun(r);
+      save();if(settledRuns.has(r))LocalSync.flush?.();showQuestion();
     }
   }
   if(cmd==='learned'||cmd==='next')next();
@@ -4896,3 +5080,8 @@ document.addEventListener('keydown',e=>{
 });
 render();
 LocalSync.start();
+if(!storageBlocked&&recoveredTasks)notify('已按原作答日期补记 '+recoveredTasks+' 项练习');
+if(!storageBlocked&&location.search==='?progress=1'&&!pop.open){
+  if(location.protocol==='https:')history.replaceState(history.state,'',location.pathname);
+  progressView();
+}
